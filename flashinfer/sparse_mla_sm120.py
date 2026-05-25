@@ -100,9 +100,9 @@ _DECODE_DSV4_DISPATCH = frozenset(
     }
 )
 _DECODE_DSV4_PAGE_BLOCK_SIZE = 64
-# Mirrors DSV4_MAX_SPLITS in include/.../decode_dsv4_kernel.cuh; the merge
-# kernel's sm_lse smem is statically sized to this bound.
-_DECODE_DSV4_MAX_SPLITS = 32
+# Default preallocated split-K scratch for DSV4 decode wrapper instances. The
+# merge kernel supports runtime num_splits; direct calls allocate exact scratch.
+_DECODE_DSV4_DEFAULT_MAX_SPLITS = 64
 
 # decode-dsv3_2 instantiation set.
 _DECODE_DSV3_2_DISPATCH = frozenset(
@@ -152,19 +152,12 @@ def _decode_dsv4_dispatchable(
     page_block_size: int,
     extra_topk: int = 0,
 ) -> bool:
-    """True iff decode-dsv4 supports this shape configuration.
-
-    The merge kernel's per-split LSE smem caps total num_splits at
-    _DECODE_DSV4_MAX_SPLITS; if the dual-cache sum exceeds that, fall through
-    to prefill rather than dispatching.
-    """
-    num_splits = (topk + _BI - 1) // _BI + (extra_topk + _BI - 1) // _BI
+    """True iff decode-dsv4 supports this shape configuration."""
     return (
         num_tokens <= _DECODE_MAX_TOKENS
         and d_qk == 512
         and page_block_size == _DECODE_DSV4_PAGE_BLOCK_SIZE
         and (num_heads, topk) in _DECODE_DSV4_DISPATCH
-        and num_splits <= _DECODE_DSV4_MAX_SPLITS
     )
 
 
@@ -424,6 +417,9 @@ class BatchSparseMLAPagedAttentionWrapper:
         Value head dim. ``512`` for DSV3_2 / DSV4.
     device : Optional[torch.device]
         Allocation target. Defaults to the current CUDA device.
+    max_num_splits : int
+        Worst-case DSV4 decode split count for preallocated ``mid_out`` and
+        ``mid_lse`` scratch. Direct functional calls allocate exact scratch.
 
     Example
     -------
@@ -442,17 +438,21 @@ class BatchSparseMLAPagedAttentionWrapper:
         *,
         d_v: int = _D_V,
         device: Optional[torch.device] = None,
+        max_num_splits: int = _DECODE_DSV4_DEFAULT_MAX_SPLITS,
     ) -> None:
         if max_num_tokens <= 0:
             raise ValueError(f"max_num_tokens must be > 0, got {max_num_tokens}")
         if max_num_heads <= 0 or max_num_heads > 128:
             raise ValueError(f"max_num_heads must be in (0, 128], got {max_num_heads}")
+        if max_num_splits <= 0:
+            raise ValueError(f"max_num_splits must be > 0, got {max_num_splits}")
 
         if device is None:
             device = torch.device("cuda", torch.cuda.current_device())
         self._device = torch.device(device)
         self._max_num_tokens = max_num_tokens
         self._max_num_heads = max_num_heads
+        self._max_num_splits = max_num_splits
         self._d_v = d_v
 
         # Pre-allocated LSE buffer; sliced to actual shape on run(). Sized
@@ -467,12 +467,12 @@ class BatchSparseMLAPagedAttentionWrapper:
         # num_tokens <= _DECODE_MAX_TOKENS; prefill writes output directly.
         decode_t_max = min(max_num_tokens, _DECODE_MAX_TOKENS)
         self._mid_out = torch.empty(
-            (decode_t_max, max_num_heads, _DECODE_DSV4_MAX_SPLITS, d_v),
+            (decode_t_max, max_num_heads, max_num_splits, d_v),
             dtype=torch.bfloat16,
             device=self._device,
         )
         self._mid_lse = torch.empty(
-            (decode_t_max, max_num_heads, _DECODE_DSV4_MAX_SPLITS),
+            (decode_t_max, max_num_heads, max_num_splits),
             dtype=torch.float32,
             device=self._device,
         )
